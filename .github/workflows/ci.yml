@@ -1,0 +1,28 @@
+name: Prototype checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  recovery:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust
+        run: rustup toolchain install 1.101.0 --profile minimal --component rustfmt --component clippy
+      - run: cargo +1.101.0 fmt --check
+      - run: cargo +1.101.0 clippy --locked --all-targets -- -D warnings
+      - run: cargo +1.101.0 build --locked
+      - name: Real-process recovery
+        run: |
+          for run in {1..5}; do
+            python3 tests/recovery.py target/debug/durable-agent-poc
+          done

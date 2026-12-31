@@ -1,8 +1,8 @@
-# Durable named agents on Ractor (private prototype)
+# Ractor Virtual Actors (experimental prototype)
 
 A small application-layer experiment using Ractor 0.16.7 (MIT) on Tokio.
 Upstream reference: https://github.com/slawlor/ractor/tree/f6ea770f605e182f26fab6557dc8782f4d1b8279.
-There are no changes to upstream code and no public repository or publication.
+This is an independent experiment, not an official Ractor project. There are no changes to upstream code.
 
 ## Goal
 
@@ -86,4 +86,8 @@ claim production-ready clustering. Keep app-specific persistence separate;
 contribute a minimal reproducible issue, documentation or test upstream
 only when the integration reveals an actual gap, checking existing PRs first.
 
-No employer material or credentials used; no new fork or PR created.
+The prototype is intentionally limited to a local demonstration. No upstream fork or pull request is required to use it. Contributions proposing reproducible tests are welcome.
+
+## License
+
+Original project code is available under the MIT License (see LICENSE). Third-party dependencies retain their own terms. No ownership or endorsement by Ractor upstream is implied.

@@ -3,6 +3,9 @@ name = "durable-agent-poc"
 version = "0.1.0"
 edition = "2024"
 publish = false
+license = "MIT"
+description = "Experimental durable virtual actor recovery on Ractor and Tokio"
+repository = "https://github.com/m17kea/ractor-virtual-actors"
 
 [dependencies]
 ractor = "=0.16.7"
