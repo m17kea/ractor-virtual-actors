@@ -10,6 +10,8 @@ use std::{
     time::Duration,
 };
 
+mod postgres_store;
+
 type Reply = Result<Value, String>;
 
 #[derive(Debug, Deserialize)]
@@ -19,6 +21,12 @@ enum Command {
         agent: String,
         operation: String,
         delta: i64,
+        #[serde(default)]
+        epoch: Option<i64>,
+    },
+    Acquire {
+        agent: String,
+        expected_epoch: i64,
     },
     Read {
         agent: String,
@@ -28,7 +36,7 @@ enum Command {
 impl Command {
     fn agent(&self) -> &str {
         match self {
-            Self::Apply { agent, .. } | Self::Read { agent } => agent,
+            Self::Apply { agent, .. } | Self::Read { agent } | Self::Acquire { agent, .. } => agent,
         }
     }
 }
@@ -89,6 +97,7 @@ fn execute(path: &Path, cmd: Command) -> Reply {
             agent,
             operation,
             delta,
+            epoch: None,
         } => {
             if agent.is_empty()
                 || operation.is_empty()
@@ -135,6 +144,7 @@ fn execute(path: &Path, cmd: Command) -> Reply {
                 json!({"result": new, "duplicate": false})
             }
         }
+        _ => return Err("ownership requires PostgreSQL mode".into()),
     };
     tx.commit().map_err(|e| e.to_string())?;
     Ok(response)
@@ -144,8 +154,41 @@ struct DurableAgent;
 enum Message {
     Execute(Command, RpcReplyPort<Reply>),
 }
+#[derive(Clone)]
+enum Backend {
+    Sqlite(PathBuf),
+    Postgres {
+        dsn: String,
+        worker: String,
+        pause: Option<PathBuf>,
+    },
+}
+impl Backend {
+    fn run(&self, cmd: Command) -> Reply {
+        match self {
+            Self::Sqlite(path) => execute(path, cmd),
+            Self::Postgres { dsn, worker, pause } => {
+                // Test barrier is reached inside the actor, before connecting
+                // to PostgreSQL or holding any database transaction/lock.
+                if matches!(cmd, Command::Apply { .. })
+                    && let Some(dir) = pause
+                {
+                    std::fs::write(dir.join("waiting"), b"ready").map_err(|e| e.to_string())?;
+                    let deadline = std::time::Instant::now() + Duration::from_secs(25);
+                    while !dir.join("release").exists() {
+                        if std::time::Instant::now() >= deadline {
+                            return Err("test barrier timed out".into());
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+                postgres_store::execute(dsn, worker, cmd)
+            }
+        }
+    }
+}
 struct State {
-    db: PathBuf,
+    backend: Backend,
     key: String,
 }
 impl Actor for DurableAgent {
@@ -170,8 +213,8 @@ impl Actor for DurableAgent {
             let _ = reply.send(Err("wrong actor identity".into()));
             return Ok(());
         }
-        let path = state.db.clone();
-        let result = tokio::task::spawn_blocking(move || execute(&path, cmd))
+        let backend = state.backend.clone();
+        let result = tokio::task::spawn_blocking(move || backend.run(cmd))
             .await
             .unwrap_or_else(|e| Err(e.to_string()));
         // Reply only after transaction commits; dropped reply is retriable.
@@ -183,20 +226,39 @@ impl Actor for DurableAgent {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
-    let db = PathBuf::from(
-        args.next()
-            .ok_or("usage: durable-agent-poc DB WORKER [--crash-after-commit]")?,
-    );
+    let mode = args.next().ok_or("usage: durable-agent-poc DB|--postgres WORKER [--crash-after-commit|--pause-before-apply DIR]")?;
     let worker = args.next().ok_or("missing worker identity")?;
-    let crash = match args.next().as_deref() {
-        None => false,
-        Some("--crash-after-commit") => true,
+    if worker.is_empty() || worker.len() > 128 {
+        return Err("invalid worker identity".into());
+    }
+    let (crash, pause) = match args.next().as_deref() {
+        None => (false, None),
+        Some("--crash-after-commit") => (true, None),
+        Some("--pause-before-apply") if mode == "--postgres" => (
+            false,
+            Some(PathBuf::from(
+                args.next().ok_or("missing barrier directory")?,
+            )),
+        ),
         _ => return Err("unknown test option".into()),
     };
     if args.next().is_some() {
         return Err("too many arguments".into());
     }
-    init(&db)?;
+    let backend = if mode == "--postgres" {
+        let dsn = std::env::var("ACTOR_TEST_POSTGRES_URL")?;
+        let url = dsn.clone();
+        tokio::task::spawn_blocking(move || postgres_store::init(&url)).await??;
+        Backend::Postgres {
+            dsn,
+            worker: worker.clone(),
+            pause,
+        }
+    } else {
+        let path = PathBuf::from(mode);
+        init(&path)?;
+        Backend::Sqlite(path)
+    };
     let mut actors: HashMap<String, ActorRef<Message>> = HashMap::new();
     println!("{}", json!({"ready": worker, "pid": std::process::id()}));
     io::stdout().flush()?;
@@ -221,7 +283,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Some(format!("agent:{key}")),
                 DurableAgent,
                 State {
-                    db: db.clone(),
+                    backend: backend.clone(),
                     key: key.clone(),
                 },
             )
@@ -229,13 +291,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             actors.insert(key.clone(), actor);
         }
         let actor = &actors[&key];
-        let result = call_t!(actor, Message::Execute, 10000, cmd)
+        let is_apply = matches!(cmd, Command::Apply { .. });
+        let result = call_t!(actor, Message::Execute, 30000, cmd)
             .map_err(|e| e.to_string())
             .and_then(|v| v);
         match result {
             Ok(value) => {
                 // Deliberate fixture fault: commit succeeded, no client response.
-                if crash {
+                if crash && is_apply {
                     std::process::exit(88);
                 }
                 println!("{}", json!({"worker":worker,"agent":key,"ok":value}));

@@ -12,6 +12,20 @@ jobs:
   recovery:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:17.12
+        env:
+          POSTGRES_USER: fixture
+          POSTGRES_PASSWORD: fixture-only
+          POSTGRES_DB: ractor_fencing_test_ci
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U fixture -d ractor_fencing_test_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -26,3 +40,9 @@ jobs:
           for run in {1..5}; do
             python3 tests/recovery.py target/debug/durable-agent-poc
           done
+      - name: Real-process PostgreSQL ownership fencing
+        env:
+          ACTOR_TEST_POSTGRES_URL: "host=127.0.0.1 port=${{ job.services.postgres.ports[5432] }} user=fixture password=fixture-only dbname=ractor_fencing_test_ci"
+        run: |
+          command -v psql || (sudo apt-get update && sudo apt-get install -y postgresql-client)
+          python3 tests/fencing.py target/debug/durable-agent-poc
