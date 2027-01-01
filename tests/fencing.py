@@ -139,7 +139,7 @@ try:
         assert acquire(d, 3)["ok"]["epoch"] == 4
         assert apply(d, 4, "Z", 10)["ok"] == {"result": 23, "duplicate": True}
         assert state(d) == {"owner":"worker-d","epoch":4,"count":23,"effects":4,"outbox":4}
-        assert sql("SELECT string_agg(operation||':'||epoch,',' ORDER BY operation) FROM outbox_intent WHERE agent='agent-1'") == "X:2,Y:2,Z:3,rollback:2"
+        assert sql("SELECT string_agg(operation||':'||epoch,',' ORDER BY operation COLLATE \"C\") FROM outbox_intent WHERE agent='agent-1'") == "X:2,Y:2,Z:3,rollback:2"
         print("PASS: real two-worker fenced takeover; stale writes/replay rejected; idempotency; CAS race; per-key isolation; DB-trigger rollback; SIGKILL; commit-before-ACK restart; coherent readback")
 finally:
     for process in WORKERS:
