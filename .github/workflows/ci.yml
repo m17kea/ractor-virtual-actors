@@ -46,3 +46,13 @@ jobs:
         run: |
           command -v psql || (sudo apt-get update && sudo apt-get install -y postgresql-client)
           python3 tests/fencing.py target/debug/durable-agent-poc
+      - name: Real-process PostgreSQL outbox delivery recovery
+        env:
+          PGHOST: 127.0.0.1
+          PGPORT: ${{ job.services.postgres.ports[5432] }}
+          PGUSER: fixture
+          PGPASSWORD: fixture-only
+          ACTOR_TEST_POSTGRES_URL: "host=127.0.0.1 port=${{ job.services.postgres.ports[5432] }} user=fixture password=fixture-only dbname=ractor_fencing_test_outbox_ci"
+        run: |
+          createdb -T template0 --encoding=UTF8 --locale=en_US.utf8 ractor_fencing_test_outbox_ci
+          python3 tests/outbox.py target/debug/durable-agent-poc

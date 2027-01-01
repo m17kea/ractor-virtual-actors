@@ -125,19 +125,92 @@ printf '%s\n' '{"kind":"acquire","agent":"a","expected_epoch":0}' '{"kind":"appl
 
 Only callers of this database transaction path are fenced. Worker names and
 commands are trusted fixture inputs, not authenticated identities, and an
-operator explicitly elects the next owner. The outbox is synthetic intent
-storage; a generic downstream API cannot promise exactly-once execution
-merely because its intent is durable. No dispatch, no external side effects,
-no automated lease expiration, no production cluster or partition tolerance
-are claimed. Ambiguous commit outcomes require retry with the same operation
+operator explicitly elects the next owner. The outbox stores synthetic intents. The dispatch experiment below adds a
+separately committed idempotent consumer receipt; a generic downstream API
+cannot promise exactly-once execution merely because its intent is durable.
+No external side effects, automated lease expiration, production cluster or
+partition tolerance are claimed. Ambiguous commit outcomes require retry with the same operation
 ID under the current owner.
+
+## Durable synthetic outbox delivery experiment
+
+PostgreSQL mode extends the existing intent table with a durable pending
+marker (unacknowledged by default). Initialization preserves previously
+committed intents and treats them as pending. SQLite mode is unchanged:
+it demonstrates local state and operation recovery, not outbox dispatch.
+
+The actor commits state, operation ledger and exact event payload atomically;
+the event identity is the tuple `(agent, operation)`, not a concatenated
+string or a worker- or epoch-specific identifier. Its result and originating
+epoch are immutable and retained after acknowledgement. Actor ownership
+continues to fence new writes. An intent committed by an earlier valid
+owner remains deliverable after reassignment; dispatchers cannot create
+or modify actor state.
+
+```text
+fenced actor transaction:  state + ledger + pending event   COMMIT
+dispatch attempt:          read committed pending event
+synthetic consumer:        unique event ID + exact payload  COMMIT
+outbox acknowledgement:    verify durable matching receipt  COMMIT
+```
+
+The consumer table is a synthetic durable side-effect record in the same
+test database, but its write and acknowledgement are independent
+transactions. If the process exits before delivery, the event remains
+pending. If it exits after the consumer commit but before acknowledgement,
+the next attempt delivers the same identity and payload, the consumer
+deduplicates, and acknowledgement records the matching receipt. A receipt
+with mismatched payload is rejected, never acknowledged.
+
+Dispatch is explicit and can be performed by a process without actor
+placement. With the dedicated test DSN configured as above:
+
+```sh
+printf '%s\n' '{"kind":"dispatch","agent":"a"}' \
+  | target/debug/durable-agent-poc --postgres dispatcher-a
+```
+
+A dispatch returns an acknowledged receipt with the event tuple, original
+result/epoch and whether delivery was a duplicate, or `{"pending":false}`.
+Call it repeatedly to drain pending events, and retry after errors or
+process failure. A successful acknowledgement is persisted rather than
+deleting history. A failed acknowledgement leaves the intent pending.
+The fixture fault switches are `--crash-before-delivery` (exit 89),
+`--crash-after-delivery` (exit 90), and `--pause-before-delivery DIR`
+for an acceptance-test barrier before the consumer transaction.
+
+Dispatchers do not reserve work or hold database locks across delivery.
+Two may read the same pending event and both attempt delivery, but only
+one matching consumer effect row is inserted. They can independently ACK
+the same durable receipt. This proves **at-least-once retry semantics with
+an idempotent synthetic consumer**, conditional on resumed dispatch and a
+working database. No delivery order, fair scheduling, automatic retry
+service, backoff, poison-event handling, authenticated transport,
+remote consumer, or exactly-once external action is implemented.
+A real external sink would need to enforce its own stable idempotency
+key and durable receipt; an outbox alone is insufficient.
+
+Run the actual multi-process delivery experiment against another empty
+dedicated fixture (do not reuse the fencing harness database):
+
+```sh
+createdb -h 127.0.0.1 ractor_fencing_test_outbox
+export ACTOR_TEST_POSTGRES_URL='host=127.0.0.1 dbname=ractor_fencing_test_outbox'
+python3 tests/outbox.py target/debug/durable-agent-poc
+```
+
+The harness verifies the previous schema's pending intent survives
+upgrade, commit-before-reply and delivery-before-ACK crashes, concurrent
+duplicate attempts during owner reassignment, operation isolation,
+payload mismatch, and rollback of event insertion, consumer delivery,
+and acknowledgement. CI uses a fresh non-C-locale database.
 
 ## Next steps and upstream boundary
 
 1. Introduce an independently tested lease/activation policy and database-clock
-   expiry, authenticated placement decisions, fencing across dispatch
-   boundaries and an idempotent downstream sink. Add restart and partition
-   scenarios before claiming continuous availability.
+   expiry, authenticated placement decisions, and a separately deployed
+   idempotent downstream sink with an authenticated dispatcher. Add retry
+   scheduling and partition scenarios before claiming continuous availability.
 2. Implement authenticated request routing and timeouts between workers.
    Only after the actor semantics are proven consider Kubernetes discovery,
    rolling-upgrade compatibility, metrics, and pod failure tests.
@@ -148,7 +221,7 @@ claim production-ready clustering. Keep app-specific persistence separate;
 contribute a minimal reproducible issue, documentation or test upstream
 only when the integration reveals an actual gap, checking existing PRs first.
 
-The prototype is intentionally limited to explicit local recovery and fenced ownership demonstrations. No upstream fork or pull request is required to use it. Contributions proposing reproducible tests are welcome.
+The prototype is intentionally limited to local recovery, fenced ownership and synthetic delivery demonstrations. No upstream fork or pull request is required to use it. Contributions proposing reproducible tests are welcome.
 
 ## License
 

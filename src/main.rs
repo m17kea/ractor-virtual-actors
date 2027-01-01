@@ -31,12 +31,18 @@ enum Command {
     Read {
         agent: String,
     },
+    Dispatch {
+        agent: String,
+    },
 }
 
 impl Command {
     fn agent(&self) -> &str {
         match self {
-            Self::Apply { agent, .. } | Self::Read { agent } | Self::Acquire { agent, .. } => agent,
+            Self::Apply { agent, .. }
+            | Self::Read { agent }
+            | Self::Acquire { agent, .. }
+            | Self::Dispatch { agent } => agent,
         }
     }
 }
@@ -144,10 +150,30 @@ fn execute(path: &Path, cmd: Command) -> Reply {
                 json!({"result": new, "duplicate": false})
             }
         }
-        _ => return Err("ownership requires PostgreSQL mode".into()),
+        _ => return Err("ownership and dispatch require PostgreSQL mode".into()),
     };
     tx.commit().map_err(|e| e.to_string())?;
     Ok(response)
+}
+
+#[derive(Clone)]
+enum DispatchFault {
+    None,
+    CrashBeforeDelivery,
+    CrashAfterDelivery,
+    PauseBeforeDelivery(PathBuf),
+}
+
+fn wait_for_release(dir: &Path) -> Result<(), String> {
+    std::fs::write(dir.join("waiting"), b"ready").map_err(|e| e.to_string())?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(25);
+    while !dir.join("release").exists() {
+        if std::time::Instant::now() >= deadline {
+            return Err("test barrier timed out".into());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
 }
 
 struct DurableAgent;
@@ -161,26 +187,28 @@ enum Backend {
         dsn: String,
         worker: String,
         pause: Option<PathBuf>,
+        dispatch_fault: DispatchFault,
     },
 }
 impl Backend {
     fn run(&self, cmd: Command) -> Reply {
         match self {
             Self::Sqlite(path) => execute(path, cmd),
-            Self::Postgres { dsn, worker, pause } => {
+            Self::Postgres {
+                dsn,
+                worker,
+                pause,
+                dispatch_fault,
+            } => {
                 // Test barrier is reached inside the actor, before connecting
                 // to PostgreSQL or holding any database transaction/lock.
                 if matches!(cmd, Command::Apply { .. })
                     && let Some(dir) = pause
                 {
-                    std::fs::write(dir.join("waiting"), b"ready").map_err(|e| e.to_string())?;
-                    let deadline = std::time::Instant::now() + Duration::from_secs(25);
-                    while !dir.join("release").exists() {
-                        if std::time::Instant::now() >= deadline {
-                            return Err("test barrier timed out".into());
-                        }
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
+                    wait_for_release(dir)?;
+                }
+                if let Command::Dispatch { agent } = cmd {
+                    return postgres_store::dispatch(dsn, &agent, dispatch_fault);
                 }
                 postgres_store::execute(dsn, worker, cmd)
             }
@@ -226,18 +254,32 @@ impl Actor for DurableAgent {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
-    let mode = args.next().ok_or("usage: durable-agent-poc DB|--postgres WORKER [--crash-after-commit|--pause-before-apply DIR]")?;
+    let mode = args.next().ok_or("usage: durable-agent-poc DB|--postgres WORKER [--crash-after-commit|--pause-before-apply DIR|--crash-before-delivery|--crash-after-delivery|--pause-before-delivery DIR]")?;
     let worker = args.next().ok_or("missing worker identity")?;
     if worker.is_empty() || worker.len() > 128 {
         return Err("invalid worker identity".into());
     }
-    let (crash, pause) = match args.next().as_deref() {
-        None => (false, None),
-        Some("--crash-after-commit") => (true, None),
+    let (crash, pause, dispatch_fault) = match args.next().as_deref() {
+        None => (false, None, DispatchFault::None),
+        Some("--crash-after-commit") => (true, None, DispatchFault::None),
         Some("--pause-before-apply") if mode == "--postgres" => (
             false,
             Some(PathBuf::from(
                 args.next().ok_or("missing barrier directory")?,
+            )),
+            DispatchFault::None,
+        ),
+        Some("--crash-before-delivery") if mode == "--postgres" => {
+            (false, None, DispatchFault::CrashBeforeDelivery)
+        }
+        Some("--crash-after-delivery") if mode == "--postgres" => {
+            (false, None, DispatchFault::CrashAfterDelivery)
+        }
+        Some("--pause-before-delivery") if mode == "--postgres" => (
+            false,
+            None,
+            DispatchFault::PauseBeforeDelivery(PathBuf::from(
+                args.next().ok_or("missing delivery barrier directory")?,
             )),
         ),
         _ => return Err("unknown test option".into()),
@@ -253,6 +295,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             dsn,
             worker: worker.clone(),
             pause,
+            dispatch_fault,
         }
     } else {
         let path = PathBuf::from(mode);

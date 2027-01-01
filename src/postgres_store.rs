@@ -1,5 +1,5 @@
 //! An explicitly assigned, fenced PostgreSQL owner; not automatic leasing.
-use crate::{Command, Reply};
+use crate::{Command, DispatchFault, Reply, wait_for_release};
 use postgres::{Client, NoTls, Transaction};
 use serde_json::json;
 
@@ -53,6 +53,15 @@ pub fn init(dsn: &str) -> Result<(), String> {
             epoch BIGINT NOT NULL,
             PRIMARY KEY (agent,operation),
             FOREIGN KEY (agent,operation) REFERENCES operation_ledger(agent,operation)
+        );
+        ALTER TABLE outbox_intent ADD COLUMN IF NOT EXISTS acknowledged BOOLEAN NOT NULL DEFAULT FALSE;
+        CREATE TABLE IF NOT EXISTS synthetic_consumer (
+            agent TEXT NOT NULL,
+            operation TEXT NOT NULL,
+            result BIGINT NOT NULL,
+            epoch BIGINT NOT NULL,
+            PRIMARY KEY (agent,operation),
+            FOREIGN KEY (agent,operation) REFERENCES outbox_intent(agent,operation)
         );",
     )
     .map_err(err)?;
@@ -78,6 +87,9 @@ pub fn execute(dsn: &str, worker: &str, cmd: Command) -> Reply {
     let mut client = connect(dsn)?;
     let mut tx = client.transaction().map_err(err)?;
     let response = match cmd {
+        Command::Dispatch { .. } => {
+            return Err("dispatch requires the separate delivery path".into());
+        }
         Command::Acquire {
             agent,
             expected_epoch,
@@ -179,4 +191,100 @@ pub fn execute(dsn: &str, worker: &str, cmd: Command) -> Reply {
     };
     tx.commit().map_err(err)?;
     Ok(response)
+}
+
+// Event identity is a tuple, not a delimiter-joined string. Its payload and
+// originating epoch never change after the fenced actor commit.
+struct Event {
+    agent: String,
+    operation: String,
+    result: i64,
+    epoch: i64,
+}
+
+// A snapshot read deliberately does not reserve or lock an event across
+// delivery. Concurrent dispatchers may deliver the same event. Only a durable,
+// idempotent consumer can make that safe; delivery is at-least-once when retried.
+fn next_pending(dsn: &str, agent: &str) -> Result<Option<Event>, String> {
+    let mut client = connect(dsn)?;
+    Ok(client
+        .query_opt(
+            "SELECT operation,result,epoch FROM outbox_intent
+         WHERE agent=$1 AND NOT acknowledged ORDER BY operation COLLATE \"C\" LIMIT 1",
+            &[&agent],
+        )
+        .map_err(err)?
+        .map(|row| Event {
+            agent: agent.to_owned(),
+            operation: row.get(0),
+            result: row.get(1),
+            epoch: row.get(2),
+        }))
+}
+
+// Synthetic consumer uses an independent transaction. This represents a
+// durable consumer-side idempotency boundary, NOT a real remote effect.
+// The separate commit makes the delivery-before-ACK failure window real.
+fn deliver(dsn: &str, event: &Event) -> Result<bool, String> {
+    let mut client = connect(dsn)?;
+    let mut tx = client.transaction().map_err(err)?;
+    let inserted = tx
+        .execute(
+            "INSERT INTO synthetic_consumer(agent,operation,result,epoch) VALUES ($1,$2,$3,$4)
+         ON CONFLICT (agent,operation) DO NOTHING",
+            &[&event.agent, &event.operation, &event.result, &event.epoch],
+        )
+        .map_err(err)?;
+    let stored = tx
+        .query_one(
+            "SELECT result,epoch FROM synthetic_consumer WHERE agent=$1 AND operation=$2",
+            &[&event.agent, &event.operation],
+        )
+        .map_err(err)?;
+    if stored.get::<_, i64>(0) != event.result || stored.get::<_, i64>(1) != event.epoch {
+        return Err("consumer idempotency key reused with different payload".into());
+    }
+    tx.commit().map_err(err)?;
+    Ok(inserted == 0)
+}
+
+// Acknowledge only an exact committed consumer receipt, in its own
+// transaction. A repeat ACK is harmless; do not delete the evidence.
+fn acknowledge(dsn: &str, event: &Event) -> Result<(), String> {
+    let mut client = connect(dsn)?;
+    let mut tx = client.transaction().map_err(err)?;
+    let matched = tx
+        .execute(
+            "UPDATE outbox_intent SET acknowledged=TRUE
+         WHERE agent=$1 AND operation=$2 AND result=$3 AND epoch=$4
+         AND EXISTS(SELECT 1 FROM synthetic_consumer
+                    WHERE agent=$1 AND operation=$2 AND result=$3 AND epoch=$4)",
+            &[&event.agent, &event.operation, &event.result, &event.epoch],
+        )
+        .map_err(err)?;
+    if matched != 1 {
+        return Err("cannot acknowledge event without matching durable receipt".into());
+    }
+    tx.commit().map_err(err)
+}
+
+pub fn dispatch(dsn: &str, agent: &str, fault: &DispatchFault) -> Reply {
+    let Some(event) = next_pending(dsn, agent)? else {
+        return Ok(json!({"pending":false}));
+    };
+    match fault {
+        DispatchFault::CrashBeforeDelivery => std::process::exit(89),
+        DispatchFault::PauseBeforeDelivery(dir) => wait_for_release(dir)?,
+        _ => {}
+    }
+    let duplicate = deliver(dsn, &event)?;
+    if matches!(fault, DispatchFault::CrashAfterDelivery) {
+        std::process::exit(90);
+    }
+    acknowledge(dsn, &event)?;
+    Ok(json!({
+        "event":{"agent":event.agent,"operation":event.operation},
+        "result":event.result,"epoch":event.epoch,
+        "duplicate_delivery":duplicate,"acknowledged":true
+    }))
 }
