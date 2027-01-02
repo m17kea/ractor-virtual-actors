@@ -95,3 +95,57 @@ for this change. Only manual dispatch and synthetic consumer semantics
 are proven. No automatic retry scheduler, worker routing/discovery,
 real external effect, exactly-once guarantee, lease or production
 deployment is claimed.
+
+## Independent receiver milestone (2 January 2027, isolated candidate)
+
+Base: `379798f927f02f9e808e928965fc6e405ddfda57`. Rust 1.101.0
+(4fe83d837), Ractor 0.16.7, PostgreSQL 18.7, existing locked dependencies.
+Tests ran on Linux x86_64 using disposable toolchain/package storage and
+**two separate loopback PostgreSQL server instances** with separate fixture
+credentials and databases. No installed software, production database,
+external action or remote repository was changed. Both fixture servers
+were stopped after the checks.
+
+- `cargo fmt --check`, `cargo build --locked`, locked offline build and
+  strict offline Clippy passed. No dependency changes.
+- Three initial independent-consumer acceptance runs passed on fresh
+  C-locale database pairs. Two final runs of the expanded harness passed,
+  one C and one en_US.utf8, including explicit rejection of a mismatched
+  wire receipt. Prior real-process fencing and synthetic outbox tests
+  each passed twice; five SQLite recovery runs passed.
+- Receiver exit 91 after the independent inbox/effect commit but before
+  receipt: sender kept the intent pending and classified the lost reply
+  and subsequent unavailable endpoint as retryable. The restarted receiver
+  retained its durable UUID; new sender/receiver processes recovered the
+  same payload and acknowledged one matching effect/receipt.
+- Two dispatchers + two receiver processes attempted one pending event
+  concurrently after owner handoff. Exactly one inbox/effect row was
+  inserted in the separate consumer database, and duplicate receipt
+  acknowledgements left one local receipt. Old owner remained fenced.
+- A consumer-effect insert error rolled back the inbox insert. A sender
+  ACK-update error rolled back its local receipt, while the committed
+  independent effect survived. Retry recovered without a duplicate effect.
+  Dispatcher exit 90 after receipt, before local ACK, also recovered.
+- Wrong recipient, changed sender destination and switching to synthetic
+  mode were rejected. Wrong-name consumer database and non-loopback
+  listener were refused before use. No consumer tables were created in
+  the sender database and no actor/outbox tables in the receiver database.
+- A well-formed but mismatched receipt returned by a local fixture peer
+  did not create local ACK evidence. Genuine receiver retry then succeeded.
+  A deliberately conflicting stored event remained permanently mismatched,
+  pending, and unchanged; explicit dispatch of another event for the same
+  actor and the same operation on a different actor succeeded.
+- Final expanded harness readback per run: seven acknowledged sender
+  intents with matching local receipt evidence, one pending conflicting
+  intent retaining its original payload, eight consumer inbox/effect pairs
+  (including the deliberately contradictory fixture row). Counter state
+  for the main actor remained 24 across seven operations.
+
+CI adds two new dedicated test databases to the existing local PostgreSQL
+service job; remote CI has not run for this candidate. The actual receiver
+fixture runs as an independent process and writes a separate database.
+It is loopback-only and cooperative, not authenticated service networking.
+The effect is an atomic synthetic database row, not exactly-once external
+execution. Manual operator retry and event selection are proven; automatic
+retry/backoff, DLQ/quarantine, source namespaces across unrelated producer
+stores, leases, actor routing/discovery and external effects remain out of scope.

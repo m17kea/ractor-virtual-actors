@@ -205,12 +205,100 @@ duplicate attempts during owner reassignment, operation isolation,
 payload mismatch, and rollback of event insertion, consumer delivery,
 and acknowledgement. CI uses a fresh non-C-locale database.
 
+## Independent receiver experiment
+
+The preceding synthetic consumer is still available and unchanged in meaning.
+This next fixture is different. Run a receiver as an independent OS process,
+with its own dedicated PostgreSQL database, and send events to it over a
+loopback-only, bounded JSON-lines protocol. No shared database transaction
+or foreign key connects the stores; the receiver, rather than the sender,
+persists the effect and inbox in its own transaction.
+
+```text
+actor DB: fenced state + ledger + outbox event    COMMIT
+    dispatcher -> loopback TCP request (receiver ID, event)
+receiver DB: inbox key + synthetic effect row     COMMIT
+    receiver -> matching receipt (receiver ID, event, duplicate)
+actor DB: exact receipt evidence + acknowledged  COMMIT
+```
+
+The receiver allocates a UUID in its own database at first startup and reads
+the same UUID on restart. The fresh sender fixture is bound to this identity.
+Workers must supply that UUID and a loopback socket endpoint. An endpoint can
+change on restart, but switching the logical destination or mixing independent
+and synthetic delivery modes in one database is rejected. Existing databases
+without this binding can continue using the synthetic path; independent mode
+requires an empty sender fixture on first use. One logical sender store owns
+the `(agent, operation)` namespace for a receiver database. Do not point
+unrelated sender stores or concurrently restored divergent receiver database
+copies at this fixture.
+
+The receiver's unique tuple key serializes concurrent delivery across receiver
+processes. It writes a separate synthetic effect row in the **same transaction**
+as the inbox insert. Only after a successful commit does it send the receipt.
+A duplicate must match the immutable payload and the stored effect; an
+inconsistent inbox/effect is not silently repaired. The sender validates the
+exact receipt, records it and marks the intent acknowledged in one transaction.
+It never deletes the pending event or receipt history.
+
+The `--crash-after-consumer-commit` receiver fixture exits (91) after the
+commit but before the response. An unavailable receiver, lost/ambiguous reply,
+or failed database operation reports `retryable_delivery:` in the CLI error;
+retry with the original identity. A conflicting ID/payload/effect, recipient
+identity or explicit mismatched receipt reports `permanent_delivery:`; stop
+retrying that event until investigated. The optional operation in the dispatch
+command allows explicit selection of another event without modifying or
+acknowledging the problematic event. There is no automatic retry scheduler,
+quarantine, dead-letter workflow, delivery-order or expiry guarantee.
+
+Create **two empty disposable databases** (can be on separate local test server
+instances, as tested locally). Use exact loopback TCP DSNs with an explicit
+port; the independent modes reject remote addresses and wrong database-name
+prefixes before connecting. The harness needs no pre-running receiver and
+spawns/deletes its own **processes**, not databases:
+
+```sh
+createdb -h 127.0.0.1 ractor_fencing_test_independent
+createdb -h 127.0.0.1 ractor_consumer_test_independent
+export ACTOR_TEST_POSTGRES_URL='host=127.0.0.1 port=5432 dbname=ractor_fencing_test_independent'
+export ACTOR_TEST_CONSUMER_POSTGRES_URL='host=127.0.0.1 port=5432 dbname=ractor_consumer_test_independent'
+python3 tests/independent_consumer.py target/debug/durable-agent-poc
+```
+
+Add fixture-specific user/password fields to those environment DSNs if needed.
+Recreate the databases for each test run. The harness validates durable state
+in both and terminates the individual worker and receiver processes. Stop your
+disposable PostgreSQL instance(s) after testing.
+
+To run manually against fresh fixtures, keep the first process running:
+
+```sh
+target/debug/durable-agent-poc --consumer 127.0.0.1:0
+# Read its ready message for address (assigned port) and receiver (UUID).
+# In a different terminal set ACTOR_TEST_POSTGRES_URL, then:
+export ACTOR_TEST_CONSUMER_ADDR='<address from ready message>'
+export ACTOR_TEST_CONSUMER_ID='<receiver UUID from ready message>'
+printf '%s\n' '{"kind":"acquire","agent":"a","expected_epoch":0}' \
+  '{"kind":"apply","agent":"a","epoch":1,"operation":"x","delta":7}' \
+  '{"kind":"dispatch","agent":"a","operation":"x"}' \
+  | target/debug/durable-agent-poc --postgres-independent worker-a
+```
+
+The sender needs only its own database DSN and the receiver address/identity;
+the receiver needs only its own database DSN. The UUID is a durable routing
+identity, **not an authentication secret**. The protocol assumes cooperating
+local fixture processes; it has no authentication or TLS. A malicious local
+process could impersonate a receiver. The effect is a database row and not an
+actual external action. This is evidence of at-least-once retry with a durable,
+idempotent independently persisted sink, not exactly-once external execution,
+production networking, availability through partitions, or authorization.
+
 ## Next steps and upstream boundary
 
 1. Introduce an independently tested lease/activation policy and database-clock
-   expiry, authenticated placement decisions, and a separately deployed
-   idempotent downstream sink with an authenticated dispatcher. Add retry
-   scheduling and partition scenarios before claiming continuous availability.
+   expiry, authenticated placement decisions, and authenticated receiver
+   transport. Add retry scheduling, operator-managed failure policy and
+   partition scenarios before claiming continuous availability.
 2. Implement authenticated request routing and timeouts between workers.
    Only after the actor semantics are proven consider Kubernetes discovery,
    rolling-upgrade compatibility, metrics, and pod failure tests.
@@ -221,7 +309,10 @@ claim production-ready clustering. Keep app-specific persistence separate;
 contribute a minimal reproducible issue, documentation or test upstream
 only when the integration reveals an actual gap, checking existing PRs first.
 
-The prototype is intentionally limited to local recovery, fenced ownership and synthetic delivery demonstrations. No upstream fork or pull request is required to use it. Contributions proposing reproducible tests are welcome.
+The prototype is intentionally limited to local recovery, fenced ownership,
+synthetic and independent receiver fixture delivery demonstrations. No upstream
+fork or pull request is required to use it. Contributions proposing reproducible
+tests are welcome.
 
 ## License
 

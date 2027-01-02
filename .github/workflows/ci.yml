@@ -56,3 +56,15 @@ jobs:
         run: |
           createdb -T template0 --encoding=UTF8 --locale=en_US.utf8 ractor_fencing_test_outbox_ci
           python3 tests/outbox.py target/debug/durable-agent-poc
+      - name: Independently persisted receiver recovery
+        env:
+          PGHOST: 127.0.0.1
+          PGPORT: ${{ job.services.postgres.ports[5432] }}
+          PGUSER: fixture
+          PGPASSWORD: fixture-only
+          ACTOR_TEST_POSTGRES_URL: "host=127.0.0.1 port=${{ job.services.postgres.ports[5432] }} user=fixture password=fixture-only dbname=ractor_fencing_test_independent_ci"
+          ACTOR_TEST_CONSUMER_POSTGRES_URL: "host=127.0.0.1 port=${{ job.services.postgres.ports[5432] }} user=fixture password=fixture-only dbname=ractor_consumer_test_independent_ci"
+        run: |
+          psql -X -v ON_ERROR_STOP=1 -d postgres -c "CREATE DATABASE ractor_fencing_test_independent_ci TEMPLATE template0"
+          psql -X -v ON_ERROR_STOP=1 -d postgres -c "CREATE DATABASE ractor_consumer_test_independent_ci TEMPLATE template0"
+          python3 tests/independent_consumer.py target/debug/durable-agent-poc

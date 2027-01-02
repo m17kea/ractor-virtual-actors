@@ -1,6 +1,8 @@
 //! An explicitly assigned, fenced PostgreSQL owner; not automatic leasing.
+use crate::independent_consumer::{self, DeliveryError, Destination};
 use crate::{Command, DispatchFault, Reply, wait_for_release};
 use postgres::{Client, NoTls, Transaction};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 fn connect(dsn: &str) -> Result<Client, String> {
@@ -20,13 +22,61 @@ fn err(e: postgres::Error) -> String {
     e.to_string()
 }
 
-pub fn init(dsn: &str) -> Result<(), String> {
+pub fn init(dsn: &str, receiver: Option<&str>) -> Result<(), String> {
     let mut client = connect(dsn)?;
     let mut tx = client.transaction().map_err(err)?;
     // Only schema initialization uses this shared lock; normal operations
     // lock one placement row, allowing different keys to proceed independently.
     tx.query_one("SELECT pg_advisory_xact_lock(721867321385)", &[])
         .map_err(err)?;
+    // A fixture is bound to exactly one delivery destination. Never route a
+    // previously acknowledged synthetic event to a new receiver, or silently
+    // attach a previously unbound legacy database to an independent sink.
+    let destination = receiver
+        .map(|id| format!("receiver:{id}"))
+        .unwrap_or_else(|| "synthetic".to_owned());
+    let bound: bool = tx
+        .query_one(
+            "SELECT to_regclass('public.outbox_destination') IS NOT NULL",
+            &[],
+        )
+        .map_err(err)?
+        .get(0);
+    if !bound && receiver.is_some() {
+        let existing: i64 = tx
+            .query_one(
+                "SELECT count(*) FROM pg_tables WHERE schemaname='public'",
+                &[],
+            )
+            .map_err(err)?
+            .get(0);
+        if existing != 0 {
+            return Err("independent consumer requires a fresh actor fixture; legacy migration is not implicit".into());
+        }
+    }
+    tx.batch_execute(
+        "CREATE TABLE IF NOT EXISTS outbox_destination (
+            singleton BOOLEAN PRIMARY KEY CHECK (singleton),
+            destination TEXT NOT NULL
+        );",
+    )
+    .map_err(err)?;
+    tx.execute(
+        "INSERT INTO outbox_destination VALUES (TRUE,$1)
+                ON CONFLICT (singleton) DO NOTHING",
+        &[&destination],
+    )
+    .map_err(err)?;
+    let stored: String = tx
+        .query_one(
+            "SELECT destination FROM outbox_destination WHERE singleton",
+            &[],
+        )
+        .map_err(err)?
+        .get(0);
+    if stored != destination {
+        return Err("outbox fixture already bound to a different delivery destination".into());
+    }
     tx.batch_execute(
         "CREATE TABLE IF NOT EXISTS placement (
             agent TEXT PRIMARY KEY,
@@ -54,17 +104,35 @@ pub fn init(dsn: &str) -> Result<(), String> {
             PRIMARY KEY (agent,operation),
             FOREIGN KEY (agent,operation) REFERENCES operation_ledger(agent,operation)
         );
-        ALTER TABLE outbox_intent ADD COLUMN IF NOT EXISTS acknowledged BOOLEAN NOT NULL DEFAULT FALSE;
-        CREATE TABLE IF NOT EXISTS synthetic_consumer (
-            agent TEXT NOT NULL,
-            operation TEXT NOT NULL,
-            result BIGINT NOT NULL,
-            epoch BIGINT NOT NULL,
-            PRIMARY KEY (agent,operation),
-            FOREIGN KEY (agent,operation) REFERENCES outbox_intent(agent,operation)
-        );",
+        ALTER TABLE outbox_intent ADD COLUMN IF NOT EXISTS acknowledged BOOLEAN NOT NULL DEFAULT FALSE;",
     )
     .map_err(err)?;
+    if receiver.is_some() {
+        tx.batch_execute(
+            "CREATE TABLE IF NOT EXISTS independent_receipt (
+                agent TEXT NOT NULL,
+                operation TEXT NOT NULL,
+                result BIGINT NOT NULL,
+                epoch BIGINT NOT NULL,
+                receiver TEXT NOT NULL,
+                PRIMARY KEY(agent,operation),
+                FOREIGN KEY(agent,operation) REFERENCES outbox_intent(agent,operation)
+            );",
+        )
+        .map_err(err)?;
+    } else {
+        tx.batch_execute(
+            "CREATE TABLE IF NOT EXISTS synthetic_consumer (
+                agent TEXT NOT NULL,
+                operation TEXT NOT NULL,
+                result BIGINT NOT NULL,
+                epoch BIGINT NOT NULL,
+                PRIMARY KEY (agent,operation),
+                FOREIGN KEY (agent,operation) REFERENCES outbox_intent(agent,operation)
+            );",
+        )
+        .map_err(err)?;
+    }
     tx.commit().map_err(err)
 }
 
@@ -195,23 +263,26 @@ pub fn execute(dsn: &str, worker: &str, cmd: Command) -> Reply {
 
 // Event identity is a tuple, not a delimiter-joined string. Its payload and
 // originating epoch never change after the fenced actor commit.
-struct Event {
-    agent: String,
-    operation: String,
-    result: i64,
-    epoch: i64,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Event {
+    pub agent: String,
+    pub operation: String,
+    pub result: i64,
+    pub epoch: i64,
 }
 
 // A snapshot read deliberately does not reserve or lock an event across
 // delivery. Concurrent dispatchers may deliver the same event. Only a durable,
 // idempotent consumer can make that safe; delivery is at-least-once when retried.
-fn next_pending(dsn: &str, agent: &str) -> Result<Option<Event>, String> {
+fn next_pending(dsn: &str, agent: &str, operation: Option<&str>) -> Result<Option<Event>, String> {
     let mut client = connect(dsn)?;
     Ok(client
         .query_opt(
             "SELECT operation,result,epoch FROM outbox_intent
-         WHERE agent=$1 AND NOT acknowledged ORDER BY operation COLLATE \"C\" LIMIT 1",
-            &[&agent],
+         WHERE agent=$1 AND NOT acknowledged AND ($2::text IS NULL OR operation=$2)
+         ORDER BY operation COLLATE \"C\" LIMIT 1",
+            &[&agent, &operation],
         )
         .map_err(err)?
         .map(|row| Event {
@@ -268,8 +339,76 @@ fn acknowledge(dsn: &str, event: &Event) -> Result<(), String> {
     tx.commit().map_err(err)
 }
 
-pub fn dispatch(dsn: &str, agent: &str, fault: &DispatchFault) -> Reply {
-    let Some(event) = next_pending(dsn, agent)? else {
+// The independent receiver has committed in a separate database before
+// returning its matching receipt. Keep local evidence and ACK in one atomic
+// transaction; unlike the synthetic path, no cross-database SQL is possible.
+fn acknowledge_independent(
+    dsn: &str,
+    destination: &Destination,
+    event: &Event,
+) -> Result<(), DeliveryError> {
+    let mut client = connect(dsn).map_err(DeliveryError::retryable)?;
+    let mut tx = client.transaction().map_err(DeliveryError::db)?;
+    let bound: String = tx
+        .query_one(
+            "SELECT destination FROM outbox_destination WHERE singleton",
+            &[],
+        )
+        .map_err(DeliveryError::db)?
+        .get(0);
+    if bound != format!("receiver:{}", destination.identity) {
+        return Err(DeliveryError::permanent("outbox destination changed"));
+    }
+    tx.execute(
+        "INSERT INTO independent_receipt(agent,operation,result,epoch,receiver)
+         VALUES ($1,$2,$3,$4,$5) ON CONFLICT(agent,operation) DO NOTHING",
+        &[
+            &event.agent,
+            &event.operation,
+            &event.result,
+            &event.epoch,
+            &destination.identity,
+        ],
+    )
+    .map_err(DeliveryError::db)?;
+    let changed = tx
+        .execute(
+            "UPDATE outbox_intent SET acknowledged=TRUE
+         WHERE agent=$1 AND operation=$2 AND result=$3 AND epoch=$4
+         AND EXISTS(SELECT 1 FROM independent_receipt
+             WHERE agent=$1 AND operation=$2 AND result=$3 AND epoch=$4 AND receiver=$5)",
+            &[
+                &event.agent,
+                &event.operation,
+                &event.result,
+                &event.epoch,
+                &destination.identity,
+            ],
+        )
+        .map_err(DeliveryError::db)?;
+    if changed != 1 {
+        return Err(DeliveryError::permanent(
+            "cannot acknowledge without exact receipt and event",
+        ));
+    }
+    tx.commit().map_err(DeliveryError::db)
+}
+
+pub fn dispatch(
+    dsn: &str,
+    agent: &str,
+    operation: Option<&str>,
+    fault: &DispatchFault,
+    consumer: Option<&Destination>,
+) -> Reply {
+    let pending = next_pending(dsn, agent, operation).map_err(|error| {
+        if consumer.is_some() {
+            DeliveryError::retryable(error).to_string()
+        } else {
+            error
+        }
+    })?;
+    let Some(event) = pending else {
         return Ok(json!({"pending":false}));
     };
     match fault {
@@ -277,11 +416,19 @@ pub fn dispatch(dsn: &str, agent: &str, fault: &DispatchFault) -> Reply {
         DispatchFault::PauseBeforeDelivery(dir) => wait_for_release(dir)?,
         _ => {}
     }
-    let duplicate = deliver(dsn, &event)?;
+    let duplicate = if let Some(destination) = consumer {
+        independent_consumer::deliver(destination, &event).map_err(|e| e.to_string())?
+    } else {
+        deliver(dsn, &event)?
+    };
     if matches!(fault, DispatchFault::CrashAfterDelivery) {
         std::process::exit(90);
     }
-    acknowledge(dsn, &event)?;
+    if let Some(destination) = consumer {
+        acknowledge_independent(dsn, destination, &event).map_err(|e| e.to_string())?;
+    } else {
+        acknowledge(dsn, &event)?;
+    }
     Ok(json!({
         "event":{"agent":event.agent,"operation":event.operation},
         "result":event.result,"epoch":event.epoch,

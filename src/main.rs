@@ -10,6 +10,7 @@ use std::{
     time::Duration,
 };
 
+mod independent_consumer;
 mod postgres_store;
 
 type Reply = Result<Value, String>;
@@ -33,6 +34,8 @@ enum Command {
     },
     Dispatch {
         agent: String,
+        #[serde(default)]
+        operation: Option<String>,
     },
 }
 
@@ -42,7 +45,7 @@ impl Command {
             Self::Apply { agent, .. }
             | Self::Read { agent }
             | Self::Acquire { agent, .. }
-            | Self::Dispatch { agent } => agent,
+            | Self::Dispatch { agent, .. } => agent,
         }
     }
 }
@@ -188,6 +191,7 @@ enum Backend {
         worker: String,
         pause: Option<PathBuf>,
         dispatch_fault: DispatchFault,
+        consumer: Option<independent_consumer::Destination>,
     },
 }
 impl Backend {
@@ -199,6 +203,7 @@ impl Backend {
                 worker,
                 pause,
                 dispatch_fault,
+                consumer,
             } => {
                 // Test barrier is reached inside the actor, before connecting
                 // to PostgreSQL or holding any database transaction/lock.
@@ -207,8 +212,20 @@ impl Backend {
                 {
                     wait_for_release(dir)?;
                 }
-                if let Command::Dispatch { agent } = cmd {
-                    return postgres_store::dispatch(dsn, &agent, dispatch_fault);
+                if let Command::Dispatch { agent, operation } = cmd {
+                    if operation
+                        .as_ref()
+                        .is_some_and(|op| op.is_empty() || op.len() > 128)
+                    {
+                        return Err("invalid operation ID".into());
+                    }
+                    return postgres_store::dispatch(
+                        dsn,
+                        &agent,
+                        operation.as_deref(),
+                        dispatch_fault,
+                        consumer.as_ref(),
+                    );
                 }
                 postgres_store::execute(dsn, worker, cmd)
             }
@@ -254,7 +271,25 @@ impl Actor for DurableAgent {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
-    let mode = args.next().ok_or("usage: durable-agent-poc DB|--postgres WORKER [--crash-after-commit|--pause-before-apply DIR|--crash-before-delivery|--crash-after-delivery|--pause-before-delivery DIR]")?;
+    let mode = args.next().ok_or("usage: durable-agent-poc DB|--postgres|--postgres-independent WORKER [TEST OPTION], or --consumer 127.0.0.1:PORT [--crash-after-consumer-commit]")?;
+    if mode == "--consumer" {
+        let address = args.next().ok_or("missing loopback consumer address")?;
+        let crash = match args.next().as_deref() {
+            None => false,
+            Some("--crash-after-consumer-commit") => true,
+            _ => return Err("unknown consumer test option".into()),
+        };
+        if args.next().is_some() {
+            return Err("too many arguments".into());
+        }
+        // postgres::Client is synchronous; do not run it on Tokio's runtime.
+        let dsn = std::env::var("ACTOR_TEST_CONSUMER_POSTGRES_URL")?;
+        tokio::task::spawn_blocking(move || independent_consumer::serve(&dsn, &address, crash))
+            .await??;
+        return Ok(());
+    }
+    let independent = mode == "--postgres-independent";
+    let is_postgres = mode == "--postgres" || independent;
     let worker = args.next().ok_or("missing worker identity")?;
     if worker.is_empty() || worker.len() > 128 {
         return Err("invalid worker identity".into());
@@ -262,20 +297,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (crash, pause, dispatch_fault) = match args.next().as_deref() {
         None => (false, None, DispatchFault::None),
         Some("--crash-after-commit") => (true, None, DispatchFault::None),
-        Some("--pause-before-apply") if mode == "--postgres" => (
+        Some("--pause-before-apply") if is_postgres => (
             false,
             Some(PathBuf::from(
                 args.next().ok_or("missing barrier directory")?,
             )),
             DispatchFault::None,
         ),
-        Some("--crash-before-delivery") if mode == "--postgres" => {
+        Some("--crash-before-delivery") if is_postgres => {
             (false, None, DispatchFault::CrashBeforeDelivery)
         }
-        Some("--crash-after-delivery") if mode == "--postgres" => {
+        Some("--crash-after-delivery") if is_postgres => {
             (false, None, DispatchFault::CrashAfterDelivery)
         }
-        Some("--pause-before-delivery") if mode == "--postgres" => (
+        Some("--pause-before-delivery") if is_postgres => (
             false,
             None,
             DispatchFault::PauseBeforeDelivery(PathBuf::from(
@@ -287,15 +322,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.next().is_some() {
         return Err("too many arguments".into());
     }
-    let backend = if mode == "--postgres" {
+    let backend = if is_postgres {
         let dsn = std::env::var("ACTOR_TEST_POSTGRES_URL")?;
+        let consumer = if independent {
+            independent_consumer::fixture_config(&dsn, "ractor_fencing_test_")?;
+            Some(independent_consumer::Destination::from_env()?)
+        } else {
+            None
+        };
         let url = dsn.clone();
-        tokio::task::spawn_blocking(move || postgres_store::init(&url)).await??;
+        let destination = consumer.as_ref().map(|c| c.identity.clone());
+        tokio::task::spawn_blocking(move || postgres_store::init(&url, destination.as_deref()))
+            .await??;
         Backend::Postgres {
             dsn,
             worker: worker.clone(),
             pause,
             dispatch_fault,
+            consumer,
         }
     } else {
         let path = PathBuf::from(mode);
